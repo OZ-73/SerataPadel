@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Torneo di Padel</title>
 <link rel="manifest" href="manifest.json">
-<meta name="app-version" content="v78">
+<meta name="app-version" content="v79">
 <meta name="theme-color" content="#0B3D3A" media="(prefers-color-scheme: dark)">
 <meta name="theme-color" content="#F4F7F2" media="(prefers-color-scheme: light)">
 <meta name="mobile-web-app-capable" content="yes">
@@ -482,6 +482,8 @@ let selected = (function(){
 function saveSelected(){ try{ localStorage.setItem(LS_SELECTED, JSON.stringify(Array.from(selected))); }catch(e){} }
 let editingKey = null;
 let deleteArmedKey = null;
+let mergeDraft = null;     // { from, to }: unione di un giocatore doppione con un altro, in corso nel popup
+let rosterNote = '';       // messaggio di esito (non è un errore) mostrato nella sezione Giocatori
 let showRanking = false;
 let showTeamRanking = false;
 let showArchive = false;
@@ -829,7 +831,7 @@ function toggleSelected(key, checked){ if(checked) selected.add(key); else selec
 function selectAll(){ activeKeys().forEach(k => selected.add(k)); saveSelected(); render(); }
 function deselectAll(){ selected.clear(); saveSelected(); render(); }
 
-function startRename(key){ editingKey = key; deleteArmedKey = null; rosterMsg = ''; render(); }
+function startRename(key){ editingKey = key; deleteArmedKey = null; mergeDraft = null; rosterNote = ''; rosterMsg = ''; render(); }
 function saveRename(key){
   const val = cleanText(document.getElementById('rename_'+key).value).trim();
   if(!val){ editingKey = null; rosterMsg = ''; render(); return; }
@@ -894,6 +896,83 @@ function inLiveTournament(key){
   if(t.mode && t.mode !== 'fixed') return (t.players || []).indexOf(key) >= 0;
   const nm = roster[key].name;
   return (t.teams || []).some(tm => (tm.players || []).indexOf(nm) >= 0 || (tm.subs || []).some(sb => sb.out === nm || sb.in === nm));
+}
+// ---------- unione di due giocatori (stessa persona registrata con due nomi) ----------
+// Il doppione ("from") sparisce e tutta la sua storia passa all'altro ("to"): partite, extra, lati Sx/Dx, nomi nelle squadre.
+// Si riusa archiveSubApply (la stessa del cambio giocatore in archivio, esteso a tutto il torneo).
+function mergePlan(fromId, toId){
+  const r = { ok:false, msg:'', tournaments:0, matches:0, extras:0 };
+  if(!roster[fromId] || !roster[toId] || fromId === toId){ r.msg = 'Scegli l\'altro giocatore.'; return r; }
+  const live = [fromId, toId].find(inLiveTournament);
+  if(live){ r.msg = roster[live].name+' sta giocando il torneo in corso: unisci i giocatori a torneo finito.'; return r; }
+  ensureArchiveIds();
+  const both = [];
+  archive.forEach(a => {
+    const ids = archiveParticipants(a).map(x => x.id);
+    const hasF = ids.indexOf(fromId) >= 0, hasT = ids.indexOf(toId) >= 0;
+    if(hasF && hasT){ both.push(a); return; }
+    if(!hasF) return;
+    r.tournaments++;
+    (a.history || []).forEach(h => h.matches.forEach(m => { if((m.pa || []).indexOf(fromId) >= 0 || (m.pb || []).indexOf(fromId) >= 0) r.matches++; }));
+    (a.extras || []).forEach(x => { if((x.idsA || []).indexOf(fromId) >= 0 || (x.idsB || []).indexOf(fromId) >= 0) r.extras++; });
+  });
+  if(both.length){
+    r.msg = roster[fromId].name+' e '+roster[toId].name+' compaiono nello stesso torneo ('+both.length+(both.length === 1 ? ' caso' : ' casi')+'): se giocano insieme sono due persone diverse e non vanno unite.';
+    return r;
+  }
+  r.ok = true;
+  return r;
+}
+function mergePlayers(fromId, toId){
+  const plan = mergePlan(fromId, toId);
+  if(!plan.ok) return plan;
+  const from = roster[fromId], to = roster[toId];
+  const fromName = from.name, toName = to.name;
+  archive.forEach(a => {
+    if(archiveParticipants(a).some(x => x.id === fromId)){
+      archiveSubApply(a, fromId, toId, 0);
+      (a.teams || []).forEach(tm => (tm.subs || []).forEach(sb => { if(sb.out === fromName) sb.out = toName; if(sb.in === fromName) sb.in = toName; }));
+    }
+  });
+  // conteggi già ripiegati nel rating iniziale e lato abituale
+  if(from.matches0) to.matches0 = (to.matches0 || 0) + from.matches0;
+  if(from.wins0) to.wins0 = (to.wins0 || 0) + from.wins0;
+  if(!to.side && from.side) to.side = from.side;
+  if(to.hidden && !from.hidden) to.hidden = false;
+  renameInTournament(fromName, toName);
+  delete roster[fromId];
+  selected.delete(fromId);
+  saveSelected();
+  recomputeRatings();
+  saveRoster();
+  saveArchive();
+  plan.fromName = fromName; plan.toName = toName;
+  return plan;
+}
+function openMerge(key){ mergeDraft = { from:key, to:'' }; rosterMsg = ''; deleteArmedKey = null; render(); }
+function cancelMerge(){ mergeDraft = null; render(); }
+function setMergeTarget(v){ if(mergeDraft){ mergeDraft.to = v; render(); } }
+function confirmMerge(){
+  if(!mergeDraft || !mergeDraft.to) return;
+  const res = mergePlayers(mergeDraft.from, mergeDraft.to);
+  if(!res.ok){ rosterMsg = res.msg; render(); return; }
+  mergeDraft = null; editingKey = null; rosterMsg = '';
+  rosterNote = res.fromName+' unito a '+res.toName+': '+res.matches+(res.matches === 1 ? ' partita' : ' partite')+(res.extras ? ' e '+res.extras+' extra' : '')+' in '+res.tournaments+(res.tournaments === 1 ? ' torneo' : ' tornei')+'.';
+  render();
+}
+function mergePanelHtml(key){
+  if(!mergeDraft || mergeDraft.from !== key) return '<button class="ghost" style="margin-top:8px;width:100%;" onclick="openMerge('+jsArg(key)+')">🔗 Unisci con un altro giocatore</button>';
+  const others = Object.keys(roster).filter(k => k !== key && !roster[k].hidden).sort((x, y) => roster[x].name.localeCompare(roster[y].name));
+  const plan = mergeDraft.to ? mergePlan(key, mergeDraft.to) : null;
+  let h = '<div class="banner" style="margin-top:14px;"><p style="margin:0 0 8px;"><b>Unisci i doppioni</b>: <b>'+esc(roster[key].name)+'</b> è la stessa persona di…</p>';
+  h += '<select id="mergeTarget" onchange="setMergeTarget(this.value)"><option value="">— scegli il giocatore da tenere —</option>'+others.map(k => '<option value="'+esc(k)+'"'+(mergeDraft.to === k ? ' selected' : '')+'>'+esc(roster[k].name)+'</option>').join('')+'</select>';
+  if(plan && plan.ok){
+    h += '<p class="hint" style="margin:8px 0 0;">'+esc(roster[key].name)+' sparisce dalla rubrica e le sue partite ('+plan.matches+(plan.extras ? ' + '+plan.extras+' extra' : '')+', in '+plan.tournaments+' '+(plan.tournaments === 1 ? 'torneo' : 'tornei')+') passano a <b>'+esc(roster[mergeDraft.to].name)+'</b>, che conserva nome e rating iniziale. Le classifiche si ricalcolano. Non si può annullare: meglio un backup prima (sezione Dati).</p>';
+  } else if(plan){
+    h += '<p class="err" style="margin:8px 0 0;">'+esc(plan.msg)+'</p>';
+  }
+  h += '<div class="btn-pair" style="margin-top:10px;"><button class="ghost" onclick="cancelMerge()">Annulla</button><button class="primary"'+(plan && plan.ok ? '' : ' disabled')+' onclick="confirmMerge()">🔗 Unisci</button></div></div>';
+  return h;
 }
 function playersView(){ return rosterPanel(true); }
 function askDelete(key){
@@ -4421,6 +4500,7 @@ function rosterPanel(manage){
     html += addRow;
   }
   if(rosterMsg && !editingKey){ html += '<p class="err" style="margin-top:6px;">'+esc(rosterMsg)+'</p>'; }
+  if(rosterNote && !editingKey){ html += '<p class="hint" style="margin-top:6px;">✅ '+esc(rosterNote)+'</p>'; }
   html += '</section>';
   return html;
 }
@@ -4451,6 +4531,7 @@ function playerEditModalHtml(key){
   } else {
     h += '<div class="btn-pair" style="margin-top:12px;"><button class="ghost" onclick="openProfileFromEdit('+jsArg(key)+')">📊 Profilo e statistiche</button><button class="ghost" style="color:var(--danger);" onclick="askDelete('+jsArg(key)+')">🗑️ Elimina</button></div>';
   }
+  if(deleteArmedKey !== key) h += mergePanelHtml(key);
   return h + '</div></div>';
 }
 let playerModalLast = '';
@@ -4460,8 +4541,8 @@ function syncPlayerModal(){
   const h = (editingKey && roster[editingKey] && !viewingPlayerId) ? playerEditModalHtml(editingKey) : '';
   if(h !== playerModalLast){ el.innerHTML = h; playerModalLast = h; }   // se non cambia nulla il DOM resta com'è: quello che stai scrivendo non si perde
 }
-function cancelRename(){ editingKey = null; deleteArmedKey = null; rosterMsg = ''; render(); }
-function openProfileFromEdit(key){ editingKey = null; deleteArmedKey = null; rosterMsg = ''; openPlayerProfile(key); }
+function cancelRename(){ editingKey = null; deleteArmedKey = null; mergeDraft = null; rosterMsg = ''; render(); }
+function openProfileFromEdit(key){ editingKey = null; deleteArmedKey = null; mergeDraft = null; rosterMsg = ''; openPlayerProfile(key); }
 
 // ---------- posizioni e frecce: confronto tra la classifica dopo l'ultimo torneo archiviato e quella dopo il penultimo ----------
 
@@ -6247,7 +6328,7 @@ function navCloseTop(){
   const L = navLayers();
   switch(L[L.length - 1]){
     case 'kiosk': closeKiosk(); break;
-    case 'playeredit': editingKey = null; deleteArmedKey = null; rosterMsg = ''; break;
+    case 'playeredit': editingKey = null; deleteArmedKey = null; mergeDraft = null; rosterMsg = ''; break;
     case 'profile': viewingPlayerId = null; break;
     case 'diag': showDiag = false; showRanking = true; break;
     case 'ranking': showRanking = false; break;
